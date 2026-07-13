@@ -152,6 +152,47 @@
     />
     <span id="hueShiftSpeedVal"></span>
   </div>
+
+  <hr style="border-color:#555; margin:16px 0;" />
+
+  <div class="toggle-group">
+    <label for="breathingCheckbox">Breathing Wave</label>
+    <input
+      id="breathingCheckbox"
+      type="checkbox"
+      onchange="toggleBreathing(this.checked)"
+    />
+  </div>
+
+  <div class="slider-group">
+    <label for="breathPeriodSlider">Breath Period (ms)</label>
+    <input
+      id="breathPeriodSlider"
+      type="range"
+      oninput="updateBreathPeriod(this.value)"
+    />
+    <span id="breathPeriodVal"></span>
+  </div>
+
+  <div class="slider-group">
+    <label for="breathOffsetSlider">Wave Offset / Ring (ms)</label>
+    <input
+      id="breathOffsetSlider"
+      type="range"
+      oninput="updateBreathOffset(this.value)"
+    />
+    <span id="breathOffsetVal"></span>
+  </div>
+
+  <div class="slider-group">
+    <label for="breathDepthSlider">Breath Depth (hue °)</label>
+    <input
+      id="breathDepthSlider"
+      type="range"
+      oninput="updateBreathDepth(this.value)"
+    />
+    <span id="breathDepthVal"></span>
+  </div>
 </div>
 
 <script>
@@ -162,12 +203,22 @@
         TILES_MIN  = 50,
         TILES_MAX  = 1200,
         HUE_SPEED_MIN = 1,
-        HUE_SPEED_MAX = 3;
+        HUE_SPEED_MAX = 3,
+        BREATH_PERIOD_MIN = 1000,
+        BREATH_PERIOD_MAX = 8000,
+        BREATH_OFFSET_MIN = 0,
+        BREATH_OFFSET_MAX = 400,
+        BREATH_DEPTH_MIN = 5,
+        BREATH_DEPTH_MAX = 120;
 
   let TRANSITION_DURATION = 1200;
   let DELAY_BETWEEN_LAYERS = 50;
   let numPoints = 400;
   let hueShiftSpeed = 1;
+
+  let breathPeriod = 4000;
+  let breathOffset = 120;
+  let breathDepth = 40;
 
   let width = window.innerWidth;
   let height = window.innerHeight;
@@ -178,6 +229,14 @@
   let hueShiftTimer = null;
   let startTime = 0;
   let baseColors = {};
+
+  let isBreathingOn = false;
+  let breathingTimer = null;
+  let breathBaseColors = {};
+  let breathRings = {};
+  let breathMaxRing = 1;
+  let breathStart = 0;
+  let currentAdjacency = null;
 
   function toggleDrawer() {
     const drawer = document.getElementById("drawer");
@@ -218,6 +277,27 @@
     hueSpeedSlider.step = 0.1;
     hueSpeedSlider.value = hueShiftSpeed;
     document.getElementById('hueShiftSpeedVal').textContent = hueShiftSpeed;
+
+    const breathPeriodSlider = document.getElementById('breathPeriodSlider');
+    breathPeriodSlider.min = BREATH_PERIOD_MIN;
+    breathPeriodSlider.max = BREATH_PERIOD_MAX;
+    breathPeriodSlider.step = 100;
+    breathPeriodSlider.value = breathPeriod;
+    document.getElementById('breathPeriodVal').textContent = breathPeriod;
+
+    const breathOffsetSlider = document.getElementById('breathOffsetSlider');
+    breathOffsetSlider.min = BREATH_OFFSET_MIN;
+    breathOffsetSlider.max = BREATH_OFFSET_MAX;
+    breathOffsetSlider.step = 5;
+    breathOffsetSlider.value = breathOffset;
+    document.getElementById('breathOffsetVal').textContent = breathOffset;
+
+    const breathDepthSlider = document.getElementById('breathDepthSlider');
+    breathDepthSlider.min = BREATH_DEPTH_MIN;
+    breathDepthSlider.max = BREATH_DEPTH_MAX;
+    breathDepthSlider.step = 1;
+    breathDepthSlider.value = breathDepth;
+    document.getElementById('breathDepthVal').textContent = breathDepth;
   }
 
   function adjustHue(color, shift) {
@@ -319,6 +399,12 @@
   }
 
   function startConstantHueShift() {
+    if (isBreathingOn) {
+      isBreathingOn = false;
+      const cb = document.getElementById('breathingCheckbox');
+      if (cb) cb.checked = false;
+      stopBreathing();
+    }
     if (hueShiftTimer) hueShiftTimer.stop();
     startTime = Date.now();
     baseColors = {};
@@ -347,6 +433,106 @@
     }
   }
 
+  function buildAdjacency(delaunay, n) {
+    const adj = Array.from({ length: n }, () => new Set());
+    const tri = delaunay.triangles;
+    for (let i = 0; i < tri.length; i += 3) {
+      const a = tri[i], b = tri[i + 1], c = tri[i + 2];
+      adj[a].add(b); adj[a].add(c);
+      adj[b].add(a); adj[b].add(c);
+      adj[c].add(a); adj[c].add(b);
+    }
+    return adj.map(s => [...s]);
+  }
+
+  // BFS ring distance of every cell from a seed cell.
+  function computeRings(adj, seed) {
+    const dist = {};
+    dist[seed] = 0;
+    let frontier = [seed];
+    let maxRing = 0;
+    while (frontier.length) {
+      const next = [];
+      for (const node of frontier) {
+        for (const nb of (adj[node] || [])) {
+          if (dist[nb] === undefined) {
+            dist[nb] = dist[node] + 1;
+            maxRing = Math.max(maxRing, dist[nb]);
+            next.push(nb);
+          }
+        }
+      }
+      frontier = next;
+    }
+    return { dist, maxRing };
+  }
+
+  function toggleBreathing(checked) {
+    isBreathingOn = checked;
+    if (isBreathingOn) startBreathing();
+    else stopBreathing();
+  }
+
+  // Seed the wave at a specific cell (or a random one if unspecified).
+  function seedBreathing(seedIndex) {
+    if (!currentAdjacency) return;
+    if (seedIndex === undefined) {
+      seedIndex = Math.floor(Math.random() * numPoints);
+    }
+    const { dist, maxRing } = computeRings(currentAdjacency, seedIndex);
+    breathRings = dist;
+    breathMaxRing = Math.max(1, maxRing);
+    breathStart = Date.now();
+  }
+
+  function startBreathing() {
+    if (isConstantHueShiftOn) {
+      isConstantHueShiftOn = false;
+      const cb = document.getElementById('constantHueCheckbox');
+      if (cb) cb.checked = false;
+      stopConstantHueShift();
+    }
+    stopBreathing();
+
+    // Snapshot each cell's resting color; the wave oscillates around it.
+    breathBaseColors = {};
+    svg.selectAll("path").each(function(d) {
+      if (d) breathBaseColors[d.index] = d3.select(this).attr("fill");
+    });
+
+    seedBreathing();
+
+    breathingTimer = d3.timer(() => {
+      const now = Date.now();
+      svg.selectAll("path").each(function(d) {
+        if (!d) return;
+        const base = breathBaseColors[d.index];
+        if (!base) return;
+        const ring = breathRings[d.index] || 0;
+        // Phase lags by ring distance, so the pulse rolls outward from the seed.
+        const phase = (now - breathStart - ring * breathOffset) / breathPeriod;
+        const wave = (Math.sin(phase * 2 * Math.PI) + 1) / 2; // 0..1
+        // Gently fade the swing toward the edges so it feels organic.
+        const falloff = 1 - 0.5 * (ring / breathMaxRing);
+        const shift = wave * breathDepth * falloff;
+        d3.select(this).attr("fill", adjustHue(base, shift));
+      });
+    });
+  }
+
+  function stopBreathing() {
+    if (breathingTimer) {
+      breathingTimer.stop();
+      breathingTimer = null;
+    }
+    // Restore resting colors.
+    svg.selectAll("path").each(function(d) {
+      if (d && breathBaseColors[d.index]) {
+        d3.select(this).attr("fill", breathBaseColors[d.index]);
+      }
+    });
+  }
+
   function handleRandomGradientToggle(checked) {
     useRandomGradient = checked;
     renderVoronoi();
@@ -354,11 +540,13 @@
 
   function renderVoronoi() {
     if (isConstantHueShiftOn) stopConstantHueShift();
+    if (breathingTimer) { breathingTimer.stop(); breathingTimer = null; }
     svg.attr("width", width).attr("height", height);
 
     const data = generateData();
     const delaunay = d3.Delaunay.from(data, d => d.x, d => d.y);
     const voronoi = delaunay.voronoi([0, 0, width, height]);
+    currentAdjacency = buildAdjacency(delaunay, numPoints);
 
     const chosenGradient = getGradientScale();
     const cells = data.map(d => {
@@ -385,6 +573,12 @@
       });
 
     paths.on("click", function (event, d) {
+      // While breathing, a click moves the wave's origin to the clicked tile.
+      if (isBreathingOn) {
+        console.log(`Reseeding breathing wave at tile ${d.index}`);
+        seedBreathing(d.index);
+        return;
+      }
       const visited = new Set();
       const randomHueShift = Math.floor(Math.random() * 360);
       console.log(`Tile ${d.index} clicked (hue shift: ${randomHueShift})`);
@@ -399,6 +593,9 @@
           if (d) baseColors[d.index] = d3.select(this).attr("fill");
         });
         startConstantHueShift();
+      }
+      if (isBreathingOn) {
+        startBreathing();
       }
     }, 1100);
   }
@@ -462,6 +659,21 @@
       stopConstantHueShift();
       startConstantHueShift();
     }
+  }
+  function updateBreathPeriod(value) {
+    breathPeriod = parseInt(value);
+    document.getElementById('breathPeriodVal').textContent = value;
+    console.log("Breath period updated to:", breathPeriod);
+  }
+  function updateBreathOffset(value) {
+    breathOffset = parseInt(value);
+    document.getElementById('breathOffsetVal').textContent = value;
+    console.log("Breath wave offset updated to:", breathOffset);
+  }
+  function updateBreathDepth(value) {
+    breathDepth = parseInt(value);
+    document.getElementById('breathDepthVal').textContent = value;
+    console.log("Breath depth updated to:", breathDepth);
   }
 
   renderVoronoi();
